@@ -1875,6 +1875,26 @@ describe("DM Worker — follow-gate re-check", () => {
     );
   });
 
+  it("does not hand out the link on a tap when follow status cannot be verified", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(gated);
+    mockGetUserFollowStatus.mockResolvedValue(null);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+      })
+    );
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.objectContaining({ followRecheck: true, userId: "commenter_999" }),
+      expect.objectContaining({ delay: expect.any(Number) })
+    );
+  });
+
   it("prompts and records the rejection when the last re-check still finds no follow", async () => {
     mockPrisma.automation.findFirst.mockResolvedValue(gated);
     mockGetUserFollowStatus.mockResolvedValue(false);
