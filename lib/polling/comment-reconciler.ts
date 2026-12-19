@@ -49,6 +49,10 @@ const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
 const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 10;
+// After Meta answers "Application request limit reached", sweeps pause this long.
+const RATE_LIMIT_PAUSE_MS = Number(
+  process.env.COMMENT_POLL_RATE_LIMIT_PAUSE_MS ?? 30 * 60_000
+);
 
 interface SweepStat {
   campaign: string;
@@ -95,14 +99,33 @@ export async function reconcileComments(): Promise<void> {
     },
   });
 
+  // Meta's app-level limit (error #4) is shared with real DM sends. When it
+  // was hit recently, skip this safety-net sweep so queued DMs get the budget.
+  const recentLimit = await prisma.operationalEvent
+    .findFirst({
+      where: {
+        message: { contains: "request limit reached" },
+        createdAt: { gt: new Date(Date.now() - RATE_LIMIT_PAUSE_MS) },
+      },
+      select: { id: true },
+    })
+    .catch(() => null);
+  if (recentLimit) {
+    console.log("[Comment sweep] Skipped: Meta rate limit hit recently");
+    return;
+  }
+
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, InstagramContext | null>();
+  // Several campaigns often watch the same post: read its comments once.
+  const commentCache = new Map<string, Promise<InstagramComment[]>>();
 
   for (const automation of automations) {
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,
       tokenCache: tokenCache,
+      commentCache: commentCache,
     }).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -121,6 +144,7 @@ async function sweepCampaign({
   automation,
   sinceMs,
   tokenCache,
+  commentCache,
 }: {
   automation: {
     id: string;
@@ -144,6 +168,7 @@ async function sweepCampaign({
   };
   sinceMs: number;
   tokenCache: Map<string, InstagramContext | null>;
+  commentCache: Map<string, Promise<InstagramComment[]>>;
 }): Promise<SweepStat> {
   const account = automation.instagramAccount;
   const stat: SweepStat = {
@@ -196,11 +221,17 @@ async function sweepCampaign({
   for (const mediaId of mediaIds) {
     let comments: InstagramComment[];
     try {
-      comments = await getRecentMediaComments({
-        context: accessToken,
-        mediaId: mediaId,
-        sinceMs: sinceMs,
-      });
+      const key = `${account.id}:${mediaId}`;
+      let pending = commentCache.get(key);
+      if (!pending) {
+        pending = getRecentMediaComments({
+          context: accessToken,
+          mediaId: mediaId,
+          sinceMs: sinceMs,
+        });
+        commentCache.set(key, pending);
+      }
+      comments = await pending;
     } catch (error) {
       stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
       continue;

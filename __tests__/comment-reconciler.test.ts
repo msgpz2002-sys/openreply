@@ -12,7 +12,7 @@ const { mockPrisma, queueAdd, readComments } = vi.hoisted(() => ({
     $queryRaw: vi.fn(),
     automation: { findMany: vi.fn() },
     dmLog: { findMany: vi.fn() },
-    operationalEvent: { create: vi.fn() },
+    operationalEvent: { create: vi.fn(), findFirst: vi.fn() },
   },
   queueAdd: vi.fn(),
   readComments: vi.fn(),
@@ -79,7 +79,9 @@ describe("adMediaFor", () => {
 describe("comment polling does not recreate unsafe sends", () => {
   beforeEach(() => {
     queueAdd.mockReset();
+    readComments.mockReset();
     mockPrisma.operationalEvent.create.mockResolvedValue({});
+    mockPrisma.operationalEvent.findFirst.mockResolvedValue(null);
     mockPrisma.$queryRaw.mockResolvedValue([]);
     mockPrisma.automation.findMany.mockResolvedValue([
       {
@@ -135,4 +137,23 @@ describe("comment polling does not recreate unsafe sends", () => {
         expect(data.commentId).toBe("new");
     },
   );
+
+  it("skips the sweep while Meta's request limit was hit recently", async () => {
+    mockPrisma.dmLog.findMany.mockResolvedValue([]);
+    mockPrisma.operationalEvent.findFirst.mockResolvedValue({ id: "limit" });
+    await reconcileComments();
+    expect(readComments).not.toHaveBeenCalled();
+    expect(queueAdd).not.toHaveBeenCalled();
+  });
+
+  it("reads a post's comments once when several campaigns share it", async () => {
+    mockPrisma.dmLog.findMany.mockResolvedValue([]);
+    const [campaign] = await mockPrisma.automation.findMany();
+    mockPrisma.automation.findMany.mockResolvedValue([
+      campaign,
+      { ...campaign, id: "campaign-2", name: "Campaign 2" },
+    ]);
+    await reconcileComments();
+    expect(readComments).toHaveBeenCalledTimes(1);
+  });
 });
